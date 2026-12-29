@@ -1,7 +1,7 @@
 # Copyright 2026 Zuhal Karadavut
 # SPDX-License-Identifier: Apache-2.0
 
-"""Rule 14: SUM(a + b) equivalence to SUM(a) + SUM(b)."""
+"""Rule 14: SUM(a + b) / SUM(a - b) equivalence to SUM(a) +/- SUM(b)."""
 
 from __future__ import annotations
 
@@ -26,30 +26,60 @@ from sql_rewrite_scorecard.tokens import (
 )
 
 
-def _is_binary_plus(tokens: list[Token], idx: int) -> bool:
-    """Tell a + b apart from a leading sign (+a) and an exponent (1e+3)."""
-    if tokens[idx] != ("OTHER", "+") or idx == 0 or tokens[idx - 1][0] == "OTHER":
+def _is_binary_sign(tokens: list[Token], idx: int) -> bool:
+    """Tell binary + or - apart from a leading sign (+a, -a) and an exponent (1e-3)."""
+    if tokens[idx] not in (("OTHER", "+"), ("OTHER", "-")) or idx == 0:
+        return False
+    if tokens[idx - 1][0] == "OTHER":
         return False
     return not (is_word(tokens, idx - 1, "E") and idx > 1 and tokens[idx - 2][0] == "NUM")
 
 
-def _addends(tokens: list[Token]) -> list[list[Token]]:
-    """Split an expression on the additions outside parentheses and CASE ... END."""
+def _signed_terms(tokens: list[Token]) -> list[tuple[str, list[Token]]]:
+    """Split an additive expression on top-level binary + and -, keeping each term's sign.
+
+    Parenthesized sub-expressions that add or subtract are split too, with their signs
+    flipped when the outer sign is '-': a - (b - c) becomes a, -b, +c.
+    """
     expr = unwrap_parens(tokens)
-    parts: list[list[Token]] = []
+    parts: list[tuple[str, list[Token]]] = []
+    sign = "+"
     depth = start = 0
     for idx in range(len(expr)):
         if is_punct(expr, idx, "(") or is_word(expr, idx, "CASE"):
             depth += 1
         elif is_punct(expr, idx, ")") or is_word(expr, idx, "END"):
             depth -= 1
-        elif depth == 0 and _is_binary_plus(expr, idx):
-            parts.append(expr[start:idx])
+        elif depth == 0 and _is_binary_sign(expr, idx):
+            if idx > start or parts:
+                parts.append((sign, expr[start:idx]))
+            sign = expr[idx][1]
             start = idx + 1
-    if not parts:
-        return [expr]
-    parts.append(expr[start:])
-    return [term for part in parts for term in _addends(part)]
+    if start < len(expr) or not parts:
+        parts.append((sign, expr[start:]))
+
+    terms: list[tuple[str, list[Token]]] = []
+    for outer_sign, part in parts:
+        if not part:
+            continue
+        inner = unwrap_parens(part)
+        if len(inner) != len(part):
+            nested = _signed_terms(inner)
+            if len(nested) > 1:
+                for nested_sign, term in nested:
+                    flipped = "-" if nested_sign == "+" else "+"
+                    terms.append((nested_sign if outer_sign == "+" else flipped, term))
+                continue
+        terms.append((outer_sign, part))
+    return terms
+
+
+def _format_additive(labels: list[str], signs: list[str]) -> str:
+    """Join labels with their binary signs; the first term never carries a leading sign."""
+    text = labels[0]
+    for sign, label in zip(signs[1:], labels[1:], strict=True):
+        text += f" {sign} {label}"
+    return text
 
 
 def _judge(
@@ -119,19 +149,22 @@ def check_rule14_sum_of_addition(
     line: int,
     stmt_sql: str,
 ) -> list[QueryFinding]:
-    """Check Rule 14: SUM(a + b) equivalence to SUM(a) + SUM(b)."""
+    """Check Rule 14: SUM(a + b) / SUM(a - b) equivalence to SUM(a) +/- SUM(b)."""
     findings: list[QueryFinding] = []
     for arg_tokens in _iter_sum_arg_slices(branch_tokens):
         if is_word(arg_tokens, 0, "DISTINCT"):
             continue
         if is_word(arg_tokens, 0, "ALL"):
             arg_tokens = arg_tokens[1:]
-        terms = _addends(arg_tokens)
-        if len(terms) < 2 or all(is_nonnull_literal(term, node, tables, columns) for term in terms):
+        terms = _signed_terms(arg_tokens)
+        if len(terms) < 2 or all(
+            is_nonnull_literal(term, node, tables, columns) for _sign, term in terms
+        ):
             continue
-        labels, problem = _judge(conn, terms, node, tables, columns)
-        expr = " + ".join(labels)
-        split = " + ".join(f"SUM({label})" for label in labels)
+        labels, problem = _judge(conn, [term for _sign, term in terms], node, tables, columns)
+        signs = [sign for sign, _term in terms]
+        expr = _format_additive(labels, signs)
+        split = _format_additive([f"SUM({label})" for label in labels], signs)
         if problem is None:
             reason = f"Allowed: every term of SUM({expr}) is NOT NULL; it equals {split}."
         else:
